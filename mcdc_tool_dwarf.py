@@ -311,6 +311,35 @@ def _loc_has_other_expr(expr: SAST, loc: DwarfLoc,
 
     return False
 
+
+def _expr_loc_indexes(expr: SAST, locations: list[DwarfLoc]) -> list[int]:
+    own = [i for i, loc in enumerate(locations)
+           if _file_line_col_in_expr(expr, loc.fname, loc.lp_state.line, loc.lp_state.column)]
+    if own:
+        seq = locations[own[0]].seq
+        return [i for i in own if locations[i].seq == seq]
+
+    # If nothing found retry with inlined locations
+    return [i for i, loc in enumerate(locations) if _loc_is_in_expr(expr, loc)]
+
+
+def _is_statement_loc(expr: SAST, loc: DwarfLoc, by_line: dict[int, list[SAST]]) -> bool:
+    begin = expr.loc_range.begin
+    return (loc.lp_state.is_stmt and loc.fname == begin.file
+            and loc.lp_state.line == begin.line and 0 < loc.lp_state.column <= begin.col
+            and not _loc_has_other_expr(expr, loc, by_line))
+
+
+def _statement_start(expr: SAST, locations: list[DwarfLoc], idx: int,
+                     by_line: dict[int, list[SAST]]) -> int:
+    for i in range(idx, -1, -1):
+        if _loc_has_other_expr(expr, locations[i], by_line):
+            break
+        if locations[i].lp_state.is_stmt:
+            return i
+    return idx
+
+
 def _get_addr_ranges_for_expr(expr: SAST, locations: list[DwarfLoc],
                               inlines: list[DwarfInlinedFunc],
                               expr_by_line: dict[int, list[SAST]]) -> list[(int, int)]:
@@ -360,44 +389,24 @@ def _get_addr_ranges_for_expr(expr: SAST, locations: list[DwarfLoc],
                 ret.extend(r)
     else:
         # Easy mode
-
-        # Find the sequence of the first row that matches the expression
-        # by its own file/line/column. A row that matches only through inline
-        # origin data may belong to another copy of the code
-        expr_seq = None
-        for loc in locations:
-            if _file_line_col_in_expr(expr, loc.fname, loc.lp_state.line,
-                                      loc.lp_state.column):
-                expr_seq = loc.seq
-                break
-
-        def _loc_matches(loc: DwarfLoc) -> bool:
-            """Locations of this expression, including inlines if no own locations found"""
-            if _file_line_col_in_expr(expr, loc.fname, loc.lp_state.line,
-                                      loc.lp_state.column):
-                return True
-            return expr_seq is None and _loc_is_in_expr(expr, loc)
-
-        for idx, loc in enumerate(locations):
-            if _loc_matches(loc):
-                if expr_seq is not None and loc.seq != expr_seq:
-                    continue
-                # Always update end_loc
-                if idx + 1 < len(locations) and locations[idx + 1].seq == loc.seq:
-                    end_loc = locations[idx + 1]
-                else:
-                    end_loc = locations[idx]
-                if not start_loc:
-                    start_loc = loc
-                    # Try to find begining of the statement
-                    if not loc.lp_state.is_stmt:
-                        for idx2 in range(idx, -1, -1):
-                            if _loc_has_other_expr(expr, locations[idx2],
-                                                       expr_by_line):
-                                break
-                            if locations[idx2].lp_state.is_stmt:
-                                start_loc = locations[idx2]
-                                break
+        idxs = _expr_loc_indexes(expr, locations)
+        if not idxs and expr.is_flow_control_cond():
+            stmt_idxs = [i for i, loc in enumerate(locations)
+                         if _is_statement_loc(expr, loc, expr_by_line)]
+            if stmt_idxs:
+                # select the closest column to ours
+                col = max(locations[i].lp_state.column for i in stmt_idxs)
+                # dwarf may have few locations entries with same line:column, for example:
+                #   1st entry: while loop condition
+                #   2nd entry: back branch to the while condition after loop body
+                # Thus take the first entry to not include whole while loop body in expression range
+                idxs = [next(i for i in stmt_idxs if locations[i].lp_state.column == col)]
+        if idxs:
+            first, last = idxs[0], idxs[-1]
+            start_loc = locations[_statement_start(expr, locations, first, expr_by_line)]
+            end_loc = locations[last]
+            if last + 1 < len(locations) and locations[last + 1].seq == end_loc.seq:
+                end_loc = locations[last + 1]
 
     if start_loc:
         assert end_loc

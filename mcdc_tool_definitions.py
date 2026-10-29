@@ -297,6 +297,12 @@ class SAST:
             ret.extend(ch.get_topmost_bool_expr(check))
         return ret
 
+    def is_flow_control_cond(self) -> bool:
+        expr = self
+        while isinstance(expr.parent, BoolExpression):
+            expr = expr.parent
+        return isinstance(expr.parent, FlowControlStructure) and expr.parent.inner[0] is expr
+
     def simplify(self):
         # Do simplification passes.
         for idx, ch in enumerate(self.inner):
