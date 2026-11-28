@@ -282,9 +282,8 @@ class SAST:
 
     def get_topmost_bool_expr(self, in_decision: bool = False) -> list[BoolExpression]:
         if isinstance(self, BoolExpression):
-            if in_decision or not self.is_double_not():
-                return [self]
-            return []
+            ret = [self] if in_decision or not self.is_double_not() else []
+            return ret + self.stmt_expr_decisions()
 
         ret: list[BoolExpression] = []
         for idx, ch in enumerate(self.inner):
@@ -297,6 +296,15 @@ class SAST:
         while isinstance(expr.parent, BoolExpression):
             expr = expr.parent
         return isinstance(expr.parent, FlowControlStructure) and expr.parent.inner[0] is expr
+
+    def stmt_expr_decisions(self) -> list[BoolExpression]:
+        """The decisions in the bodies of the statement expressions '({ ...; x; })'
+        inside this expression"""
+        ret: list[BoolExpression] = []
+        for ch in self.inner:
+            if ch is not None:
+                ret.extend(ch.stmt_expr_decisions())
+        return ret
 
     def simplify(self):
         # Do simplification passes.
@@ -882,6 +890,18 @@ class StatementExpression(SAST):
     @property
     def ret_expr(self):
         return self.inner[0]
+
+    def stmt_expr_decisions(self) -> list[BoolExpression]:
+        """All statements but the last one are on their own; the value of the
+        last one is part of the outer expression"""
+        body = self.inner[0].inner
+        if not body:
+            return []
+        ret: list[BoolExpression] = []
+        for stmt in body[:-1]:
+            ret.extend(stmt.get_topmost_bool_expr())
+        ret.extend(body[-1].stmt_expr_decisions())
+        return ret
 
     def simplify(self):
         for idx, ch in enumerate(self.inner):
