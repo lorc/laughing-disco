@@ -431,14 +431,10 @@ class ExprAddressData:
 
 
 def _get_next_expr_for_processing(locs: list[DwarfLoc], expressions: list[SAST],
+                                  expr_by_line: dict[int, list[SAST]],
                                   inlines: list[DwarfInlinedFunc],
                                   subprograms: dict[str, list[DWARFRange]]
                                   ) -> Optional[ExprAddressData]:
-    expr_by_line: dict[int, list[SAST]] = defaultdict(list)
-    for expr in expressions:
-        if expr.loc and expr.loc.line:
-            expr_by_line[expr.loc.line].append(expr)
-
     for expr in expressions:
         ranges = _get_addr_ranges_for_expr(expr, locs, inlines, expr_by_line)
         for r in ranges:
@@ -570,6 +566,37 @@ def _drop_merge_blocks(instructions: list[capstone.CsInsn], generated: set[int],
     return [insn for idx, insn in enumerate(instructions) if idx not in drop]
 
 
+def _nested_decisions(expr: SAST, expr_by_line: dict[int, list[SAST]]) -> list[SAST]:
+    """The other decisions inside the range of expr, e.g. 'v < 0' in
+    'while (({ int v = f(); if (v < 0) goto err; v; }) != 0)'"""
+    r = expr.loc_range
+    ret = []
+    for line in range(r.begin.line, r.end.line + 1):
+        for other in expr_by_line.get(line, ()):
+            begin, end = other.loc_range.begin, other.loc_range.end
+            if (begin, end) == (r.begin, r.end):
+                continue
+            if (_file_line_col_in_expr(expr, other.loc.file, begin.line, begin.col)
+                    and _file_line_col_in_expr(expr, other.loc.file, end.line, end.col)):
+                ret.append(other)
+    return ret
+
+
+def _drop_nested_decisions(instructions: list[capstone.CsInsn], nested: list[SAST],
+                           loc_by_addr: dict[int, DwarfLoc]) -> list[capstone.CsInsn]:
+    """Drop the instructions whose location is in a nested decision: it is
+    their code, not ours"""
+    ret = []
+    loc = None
+    for insn in instructions:
+        loc = loc_by_addr.get(insn.address, loc)
+        if loc and any(_file_line_col_in_expr(n, loc.fname, loc.lp_state.line,
+                                              loc.lp_state.column) for n in nested):
+            continue
+        ret.append(insn)
+    return ret
+
+
 def process_cu(cu: CompileUnit, elffile: ELFFile, dis, expressions: list[SAST],
                s_file_locs: list[SFileLocMap]) -> list[TracePoint]:
     global LAST_SEEN_VAR
@@ -588,7 +615,12 @@ def process_cu(cu: CompileUnit, elffile: ELFFile, dis, expressions: list[SAST],
     }
     TRACE_CU("Inlines:")
     TRACE_CU(pformat(inlines))
-    for next_expr in _get_next_expr_for_processing(dwarf_locs, expressions, inlines,
+    loc_by_addr = {loc.lp_state.address: loc for loc in dwarf_locs}
+    expr_by_line: dict[int, list[SAST]] = defaultdict(list)
+    for expr in expressions:
+        if expr.loc and expr.loc.line:
+            expr_by_line[expr.loc.line].append(expr)
+    for next_expr in _get_next_expr_for_processing(dwarf_locs, expressions, expr_by_line, inlines,
                                                   _collect_subprograms(cu)):
         # Hack include end of inlined function if its start is in range
         if _addr_inside_inlines(inlines, next_expr.end_addr):
@@ -612,6 +644,8 @@ def process_cu(cu: CompileUnit, elffile: ELFFile, dis, expressions: list[SAST],
 #            raise Exception(f"Can't get data for expr {next_expr}")
         try:
             instructions = list(dis.disasm(data, next_expr.start_addr))
+            instructions = _drop_nested_decisions(
+                instructions, _nested_decisions(next_expr.expr, expr_by_line), loc_by_addr)
             # Skip inlined functions if we are not interested in these
             fcalls = _get_fcalls_in_expr(next_expr.expr)
             skip_inlines = _get_inlines_to_skip(next_expr, inlines, fcalls)
