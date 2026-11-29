@@ -685,10 +685,16 @@ class BoolExpression(SAST):
 
         ret = self.a.a
         if isinstance(ret, BoolExpression):
-            return ret.promote_double_not()
-        cast = BoolExpression(self.loc, None, ret, self.OP_IMPLICIT_CAST)
-        cast._function_name = self._function_name
-        return cast
+            ret = ret.promote_double_not()
+        else:
+            ret = BoolExpression(self.loc, None, ret, self.OP_IMPLICIT_CAST)
+            ret._function_name = self._function_name
+        ret.parent = self.parent
+        if self.parent is not None:
+            for idx, ch in enumerate(self.parent.inner):
+                if ch is self:
+                    self.parent.inner[idx] = ret
+        return ret
 
     __bin_op_mapping = {
         "||": OP_OR,
