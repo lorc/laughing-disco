@@ -27,9 +27,9 @@ class CodeLoc:
                 self.kind = "Exp"
         else:
             self.kind = ""
-        self.file = data.get("file")
+        self.file = data.get("presumedFile", data.get("file"))
         self.col = data.get("col")
-        self.line = data.get("line")
+        self.line = data.get("presumedLine", data.get("line"))
         self.offset = data.get("offset")
         self.tokLen = data.get("tokLen")
         self.data = data
@@ -76,7 +76,7 @@ class CodeRange:
 
     def update(self, fname: str, line: str):
         self.begin.update(fname, line)
-        self.end.update(fname, line)
+        self.end.update(fname, self.begin.line)
 
 
 class ASTEntry:
@@ -126,12 +126,7 @@ class ASTEntry:
         if self.range:
             self.range.update(fname, line)
             fname = self.range.end.file
-            line = self.range.begin.line
-
-            # For goto lables, childs begins after end of lable statement,
-            # except if it is on the same line
-            if self.kind == "LabelStmt":
-                line = self.range.end.line or self.range.begin.line
+            line = self.range.end.line
 
         for ch in self.inner:
             fname, line = ch.update_locations(fname, line)
@@ -287,14 +282,28 @@ class SAST:
 
     def get_topmost_bool_expr(self, in_decision: bool = False) -> list[BoolExpression]:
         if isinstance(self, BoolExpression):
-            if in_decision or not self.is_double_not():
-                return [self]
-            return []
+            ret = [self] if in_decision or not self.is_double_not() else []
+            return ret + self.stmt_expr_decisions()
 
         ret: list[BoolExpression] = []
         for idx, ch in enumerate(self.inner):
             check = isinstance(self, FlowControlStructure) and idx == 0
             ret.extend(ch.get_topmost_bool_expr(check))
+        return ret
+
+    def is_flow_control_cond(self) -> bool:
+        expr = self
+        while isinstance(expr.parent, BoolExpression):
+            expr = expr.parent
+        return isinstance(expr.parent, FlowControlStructure) and expr.parent.inner[0] is expr
+
+    def stmt_expr_decisions(self) -> list[BoolExpression]:
+        """The decisions in the bodies of the statement expressions '({ ...; x; })'
+        inside this expression"""
+        ret: list[BoolExpression] = []
+        for ch in self.inner:
+            if ch is not None:
+                ret.extend(ch.stmt_expr_decisions())
         return ret
 
     def simplify(self):
@@ -676,10 +685,16 @@ class BoolExpression(SAST):
 
         ret = self.a.a
         if isinstance(ret, BoolExpression):
-            return ret.promote_double_not()
-        cast = BoolExpression(self.loc, None, ret, self.OP_IMPLICIT_CAST)
-        cast._function_name = self._function_name
-        return cast
+            ret = ret.promote_double_not()
+        else:
+            ret = BoolExpression(self.loc, None, ret, self.OP_IMPLICIT_CAST)
+            ret._function_name = self._function_name
+        ret.parent = self.parent
+        if self.parent is not None:
+            for idx, ch in enumerate(self.parent.inner):
+                if ch is self:
+                    self.parent.inner[idx] = ret
+        return ret
 
     __bin_op_mapping = {
         "||": OP_OR,
@@ -881,6 +896,18 @@ class StatementExpression(SAST):
     @property
     def ret_expr(self):
         return self.inner[0]
+
+    def stmt_expr_decisions(self) -> list[BoolExpression]:
+        """All statements but the last one are on their own; the value of the
+        last one is part of the outer expression"""
+        body = self.inner[0].inner
+        if not body:
+            return []
+        ret: list[BoolExpression] = []
+        for stmt in body[:-1]:
+            ret.extend(stmt.get_topmost_bool_expr())
+        ret.extend(body[-1].stmt_expr_decisions())
+        return ret
 
     def simplify(self):
         for idx, ch in enumerate(self.inner):

@@ -100,7 +100,7 @@ def get_bool_expr_map(
 
             if compile_unit and compile_unit != rel_f:
                 continue
-            if not f.endswith(".c"):
+            if not f.endswith((".c", ".i")):
                 continue
             if rel_f.startswith("tools/"):
                 continue
@@ -233,7 +233,12 @@ def handle_file(
 
     inline_locs = get_inline_loc(fname, args)
 
-    return MCDCExprInfo(fname, bool_expressions, inline_locs)
+    cu = fname
+    if fname.endswith(".i"):
+        # For .i files, read original .c file name from '# 1 "name.c"' marker
+        with open(fname) as f:
+            cu = os.path.relpath(f.readline().split('"')[1])
+    return MCDCExprInfo(cu, bool_expressions, inline_locs)
 
 
 def deep_dive(ast: ASTEntry) -> list[SAST]:
